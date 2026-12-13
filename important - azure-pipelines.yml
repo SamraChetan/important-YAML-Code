@@ -1,0 +1,176 @@
+pool: default
+trigger:
+  branches:
+    include:
+      - main
+      - feature
+
+variables:
+  workingDirectory: '$(System.DefaultWorkingDirectory)/enviroment/preprod'
+
+parameters:
+  - name: RunApply
+    displayName: Apply
+    type: string
+    default: main
+    values:
+      - main
+
+stages:
+  - stage: initandvalidate
+    jobs:
+      - job: initandvalidate
+        displayName: initandvalidate
+        steps:
+        - task: TerraformTask@5
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(workingDirectory)'
+            backendServiceArm: 'Azure subscription 1(a7281c83-2ad1-4e2c-8b1b-7f4a4b3d2d33)'
+            backendAzureRmResourceGroupName: 'practice-pipeline-rg'
+            backendAzureRmStorageAccountName: 'storagespipeline'
+            backendAzureRmContainerName: 'tfstate'
+            backendAzureRmKey: 'preprods.terraform.tfstate'
+        - task: TerraformTask@5
+          inputs:
+            provider: 'azurerm'
+            command: 'validate'
+            workingDirectory: '$(workingDirectory)'
+        - task: TerraformTask@5
+          inputs:
+            provider: 'azurerm'
+            command: 'custom'
+            workingDirectory: '$(workingDirectory)'
+            outputTo: 'console'
+            customCommand: 'fmt'
+            environmentServiceNameAzureRM: 'Azure subscription 1(1)(a7281c83-2ad1-4e2c-8b1b-7f4a4b3d2d33)'
+  - stage: Plan
+    jobs:
+      - job: Plan
+        steps:
+        - task: TerraformTask@5
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(workingDirectory)'
+            backendServiceArm: 'Azure subscription 1(a7281c83-2ad1-4e2c-8b1b-7f4a4b3d2d33)'
+            backendAzureRmResourceGroupName: 'practice-pipeline-rg'
+            backendAzureRmStorageAccountName: 'storagespipeline'
+            backendAzureRmContainerName: 'tfstate'
+            backendAzureRmKey: 'preprods.terraform.tfstate'
+        - task: TerraformTask@5
+          inputs:
+            provider: 'azurerm'
+            command: 'plan'
+            workingDirectory: '$(workingDirectory)'
+            environmentServiceNameAzureRM: 'Azure subscription 1(4)(a7281c83-2ad1-4e2c-8b1b-7f4a4b3d2d33)'
+
+  - stage: Manualapproval
+    dependsOn: Plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/featurebranch'))
+    jobs:
+      - job: Manualapprovalafterplan
+        displayName: Manual Approval After Plan
+        pool: server
+        timeoutInMinutes: 1440
+        steps:
+        - task: ManualValidation@1
+          timeoutInMinutes: 1440
+          inputs:
+            notifyUsers: 'meet.monga19920411@gmail.com'
+            approvers: 'meet.monga19920411@gmail.com'
+            instructions: 'Please review the Terraform plan and approve or reject.'
+            onTimeout: 'reject'
+
+  - stage: PRrequrestraiseautomaticaly
+    dependsOn: Manualapproval
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/featurebranch'))
+    jobs:
+      - job: CreatePR
+        displayName: Create Pull Request
+        steps:
+
+          - checkout: self
+            persistCredentials: true
+
+          - task: PowerShell@2
+            displayName: Create Pull Request Automatically
+            inputs:
+              targetType: 'inline'
+              script: |
+                $token = $env:SYSTEM_ACCESSTOKEN
+
+                $collection = "$(System.CollectionUri)"
+                $project = [uri]::EscapeDataString("$(System.TeamProject)")
+                $repoId = "$(Build.Repository.ID)"
+
+                $source = "refs/heads/featurebranch"
+                $target = "refs/heads/main"
+
+                $headers = @{
+                  Authorization = "Bearer $token"
+                  "Content-Type" = "application/json"
+                }
+
+                $baseUrl = "${collection}${project}/_apis/git/repositories/${repoId}/pullrequests"
+
+                $query = "?searchCriteria.sourceRefName=$source&searchCriteria.targetRefName=$target&searchCriteria.status=active&api-version=7.1"
+
+                $existing = Invoke-RestMethod `
+                  -Uri "${baseUrl}${query}" `
+                  -Headers $headers `
+                  -Method Get
+
+                if ($existing.count -gt 0) {
+
+                  Write-Host "An active PR already exists. Skipping creation."
+
+                }
+                else {
+
+                  $body = @{
+                    sourceRefName = $source
+                    targetRefName = $target
+                    title = "Automated PR: featurebranch to main"
+                    description = "Automatically created after Terraform validation and approval."
+                  } | ConvertTo-Json -Depth 5
+
+                  $result = Invoke-RestMethod `
+                    -Uri "${baseUrl}?api-version=7.1" `
+                    -Headers $headers `
+                    -Method Post `
+                    -Body $body
+
+                  Write-Host "Pull Request created: $($result.url)"
+                  Write-Host "PR ID: $($result.pullRequestId)"
+                }
+
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+  - stage: apply
+    displayName: Init and Apply
+    dependsOn: plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq('${{ parameters.RunApply }}', 'main'))
+    jobs:
+      - job: apply
+        displayName: Init and Apply
+        steps:
+        - task: TerraformTask@5
+          inputs:
+            provider: 'azurerm'
+            command: 'init'
+            workingDirectory: '$(workingDirectory)'
+            backendServiceArm: 'Azure subscription 1(a7281c83-2ad1-4e2c-8b1b-7f4a4b3d2d33)'
+            backendAzureRmResourceGroupName: 'practice-pipeline-rg'
+            backendAzureRmStorageAccountName: 'storagespipeline'
+            backendAzureRmContainerName: 'tfstate'
+            backendAzureRmKey: 'preprods.terraform.tfstate'
+
+        - task: TerraformTask@5
+          inputs:
+            provider: 'azurerm'
+            command: 'apply'
+            workingDirectory: '$(workingDirectory)'
+            environmentServiceNameAzureRM: 'Azure subscription 1(5)(a7281c83-2ad1-4e2c-8b1b-7f4a4b3d2d33)'
